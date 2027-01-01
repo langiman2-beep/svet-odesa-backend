@@ -1,6 +1,6 @@
 const DTEK_URL = "https://www.dtek-oem.com.ua/ua/shutdowns";
 const GITHUB_URL =
-  "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/odesa.json";
+  "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/odesa.json";
 const FALLBACK_TG_URL = "https://t.me/s/dtek_ua";
 
 const GROUPS = [
@@ -94,6 +94,22 @@ function parseUpdateMs(str) {
   );
 }
 
+function formatKyivDateTime(isoStr) {
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("uk-UA", {
+    timeZone: "Europe/Kyiv",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d);
+  const get = (t) => parts.find((p) => p.type === t)?.value || "00";
+  return `${get("day")}.${get("month")}.${get("year")} ${get("hour")}:${get("minute")}`;
+}
+
 async function fetchDtekDirect() {
   const res = await fetch(DTEK_URL, {
     headers: {
@@ -124,6 +140,10 @@ async function fetchGithubFallback() {
   const rawJson = await res.json();
   if (!rawJson || typeof rawJson !== "object" || !rawJson.fact) {
     throw new Error("Некорректная структура JSON от GitHub");
+  }
+
+  if (!rawJson.fact.update && rawJson.lastUpdated) {
+    rawJson.fact.update = formatKyivDateTime(rawJson.lastUpdated);
   }
   return rawJson;
 }
@@ -183,6 +203,31 @@ async function refreshTelegramNews() {
 }
 
 async function runScheduleCycle() {
+  // 1. Основной источник — GitHub (uapowerguardkit)
+  try {
+    const ghData = await fetchGithubFallback();
+    const curMs = parseUpdateMs(state.data?.fact?.update);
+    const ghMs = parseUpdateMs(ghData.fact?.update);
+
+    if (!state.data || ghMs >= curMs) {
+      state.data = ghData;
+      state.source = "github";
+    } else if (!state.data.preset && ghData.preset) {
+      state.data.preset = ghData.preset;
+    }
+
+    state.dtekError = null;
+    state.lastSuccessAt = Date.now();
+    state.failCount = 0;
+
+    await refreshTelegramNews();
+    setTimeout(runScheduleCycle, TEN_MINUTES);
+    return;
+  } catch (ghErr) {
+    console.warn(`[DTEK] GitHub не ответил: ${ghErr.message}`);
+  }
+
+  // 2. Запасной вариант — прямой ДТЭК (дёргаем, только если лёг GitHub)
   try {
     const dtekData = await fetchDtekDirect();
     if (!dtekData.preset && state.data?.preset) {
@@ -200,31 +245,9 @@ async function runScheduleCycle() {
     return;
   } catch (dtekErr) {
     state.dtekError = dtekErr.message;
-    console.warn(`[DTEK] Прямой запрос не прошёл: ${dtekErr.message}`);
-  }
-
-  try {
-    const ghData = await fetchGithubFallback();
-    const curMs = parseUpdateMs(state.data?.fact?.update);
-    const ghMs = parseUpdateMs(ghData.fact?.update);
-
-    if (!state.data || ghMs >= curMs) {
-      state.data = ghData;
-      state.source = "github";
-    } else if (!state.data.preset && ghData.preset) {
-      state.data.preset = ghData.preset;
-    }
-
-    state.lastSuccessAt = Date.now();
-    state.failCount = 0;
-
-    await refreshTelegramNews();
-    setTimeout(runScheduleCycle, TEN_MINUTES);
-    return;
-  } catch (ghErr) {
     state.failCount += 1;
     console.warn(
-      `[DTEK] Сбой обоих источников (${state.failCount}/10): ${ghErr.message}`,
+      `[DTEK] Сбой обоих источников (${state.failCount}/10): ${dtekErr.message}`,
     );
   }
 
