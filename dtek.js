@@ -30,6 +30,7 @@ let state = {
   lastSuccessAt: null,
   failCount: 0,
   tgNotice: null,
+  tgNotices: [],
   tgUpdatedAt: null,
 };
 
@@ -126,7 +127,7 @@ async function fetchGithubFallback() {
   return rawJson;
 }
 
-async function fetchTelegramFallback() {
+async function fetchTelegramNotices() {
   const res = await fetch(FALLBACK_TG_URL, {
     headers: { "User-Agent": "Mozilla/5.0" },
     signal: AbortSignal.timeout(FETCH_TIMEOUT),
@@ -139,20 +140,38 @@ async function fetchTelegramFallback() {
       /<div class="tgme_widget_message_text[^>]*>([\s\S]*?)<\/div>/g,
     ),
   ];
+
   const recentPosts = matches
-    .slice(-5)
+    .slice(-15)
     .map((m) =>
       decodeHtmlEntities(
         m[1]
           .replace(/<br\s*\/?>/gi, "\n")
           .replace(/<[^>]+>/g, " ")
-          .replace(/\s+/g, " ")
+          .replace(/[ \t]+/g, " ")
+          .replace(/\n{3,}/g, "\n\n")
           .trim(),
       ),
     )
-    .filter((text) => /одес/i.test(text));
+    .filter((text) => /одес|одещ/i.test(text));
 
-  return recentPosts.length > 0 ? recentPosts[recentPosts.length - 1] : null;
+  return recentPosts.slice(-5).reverse();
+}
+
+async function refreshTelegramNews() {
+  try {
+    const posts = await fetchTelegramNotices();
+    if (posts.length > 0) {
+      state.tgNotices = posts;
+      state.tgNotice = posts[0];
+      state.tgUpdatedAt = Date.now();
+      console.log(
+        `[DTEK] Telegram обновлён (постов по Одессе: ${posts.length}).`,
+      );
+    }
+  } catch (tgErr) {
+    console.warn(`[DTEK] Telegram недоступен: ${tgErr.message}`);
+  }
 }
 
 async function runScheduleCycle() {
@@ -167,11 +186,11 @@ async function runScheduleCycle() {
     state.source = "dtek";
     state.lastSuccessAt = Date.now();
     state.failCount = 0;
-    state.tgNotice = null;
     console.log(
       `[DTEK] Обновлено напрямую с ДТЭК (${dtekData.fact.update}). Следующая проверка через 10 мин.`,
     );
 
+    await refreshTelegramNews();
     setTimeout(runScheduleCycle, TEN_MINUTES);
     return;
   } catch (dtekErr) {
@@ -193,11 +212,11 @@ async function runScheduleCycle() {
 
     state.lastSuccessAt = Date.now();
     state.failCount = 0;
-    state.tgNotice = null;
     console.log(
       `[DTEK] Взят резерв с GitHub (${ghData.fact?.update}). Следующая проверка через 10 мин.`,
     );
 
+    await refreshTelegramNews();
     setTimeout(runScheduleCycle, TEN_MINUTES);
     return;
   } catch (ghErr) {
@@ -213,19 +232,9 @@ async function runScheduleCycle() {
     return;
   }
 
-  console.log("[DTEK] 10 попыток мимо. Делаем 1 запрос в Telegram...");
-  try {
-    const tgText = await fetchTelegramFallback();
-    if (tgText) {
-      state.source = "telegram";
-      state.tgNotice = tgText;
-      state.tgUpdatedAt = Date.now();
-      console.log("[DTEK] Резерв из Telegram получен.");
-    } else {
-      console.warn("[DTEK] В Telegram свежих постов по Одессе нет.");
-    }
-  } catch (tgErr) {
-    console.error(`[DTEK] Telegram недоступен: ${tgErr.message}`);
+  await refreshTelegramNews();
+  if (state.tgNotice) {
+    state.source = "telegram";
   }
 
   state.failCount = 0;
@@ -254,7 +263,6 @@ function parseDayHours(hoursObj) {
   return result;
 }
 
-// Получаем дату YYYY-MM-DD по киевскому времени для любого timestamp (в мс)
 function getKyivDateStr(ms) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Europe/Kyiv",
@@ -265,8 +273,6 @@ function getKyivDateStr(ms) {
 }
 
 function getScheduleResponse(groupInput = "1.1") {
-  const isStale =
-    !state.lastSuccessAt || Date.now() - state.lastSuccessAt > STALE_LIMIT;
   const group = GROUPS.includes(groupInput) ? groupInput : "1.1";
   const gpvKey = `GPV${group}`;
 
@@ -274,6 +280,7 @@ function getScheduleResponse(groupInput = "1.1") {
   let tomorrowSchedule = null;
   let weekSchedule = null;
   let dtekUpdatedAt = null;
+  let hasTodayData = false;
 
   if (state.data) {
     const fact = state.data.fact;
@@ -289,14 +296,19 @@ function getScheduleResponse(groupInput = "1.1") {
         (ts) => getKyivDateStr(ts * 1000) === nowKyivDate,
       );
 
-      const todayTs = matchedTodayTs || Number(fact.today) || timestamps[0];
-      const tomorrowTs = timestamps.find((ts) => ts > todayTs);
-
-      if (todayTs && fact.data[String(todayTs)]?.[gpvKey]) {
-        todaySchedule = parseDayHours(fact.data[String(todayTs)][gpvKey]);
-      }
-      if (tomorrowTs && fact.data[String(tomorrowTs)]?.[gpvKey]) {
-        tomorrowSchedule = parseDayHours(fact.data[String(tomorrowTs)][gpvKey]);
+      if (matchedTodayTs) {
+        hasTodayData = true;
+        if (fact.data[String(matchedTodayTs)]?.[gpvKey]) {
+          todaySchedule = parseDayHours(
+            fact.data[String(matchedTodayTs)][gpvKey],
+          );
+        }
+        const tomorrowTs = timestamps.find((ts) => ts > matchedTodayTs);
+        if (tomorrowTs && fact.data[String(tomorrowTs)]?.[gpvKey]) {
+          tomorrowSchedule = parseDayHours(
+            fact.data[String(tomorrowTs)][gpvKey],
+          );
+        }
       }
     }
 
@@ -307,6 +319,19 @@ function getScheduleResponse(groupInput = "1.1") {
         weekSchedule[d] = parseDayHours(preset.data[gpvKey][String(d)]);
       }
     }
+  }
+
+  const serverStale =
+    !state.lastSuccessAt || Date.now() - state.lastSuccessAt > STALE_LIMIT;
+  const isStale = serverStale || !hasTodayData;
+
+  let warningMessage = null;
+  if (serverStale) {
+    warningMessage = "Оновлень тимчасово немає з технічних причин";
+  } else if (!hasTodayData) {
+    warningMessage = dtekUpdatedAt
+      ? `Графік на сьогодні ще не оновлено (останні дані від ${dtekUpdatedAt}). Можливі екстрені відключення або день без графіків.`
+      : "Графік на сьогодні ще не опубліковано.";
   }
 
   return {
@@ -323,10 +348,9 @@ function getScheduleResponse(groupInput = "1.1") {
       ? new Date(state.tgUpdatedAt).toISOString()
       : null,
     isStale,
-    warningMessage: isStale
-      ? "Оновлень тимчасово немає з технічних причин"
-      : null,
+    warningMessage,
     tgNotice: state.tgNotice,
+    tgNotices: state.tgNotices,
     today: todaySchedule,
     tomorrow: tomorrowSchedule,
     week: weekSchedule,
