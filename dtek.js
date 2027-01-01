@@ -1,3 +1,4 @@
+const { notifyScheduleChanges } = require("./push");
 const DTEK_URL = "https://www.dtek-oem.com.ua/ua/shutdowns";
 const GITHUB_URL =
   "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/odesa.json";
@@ -210,8 +211,10 @@ async function runScheduleCycle() {
     const ghMs = parseUpdateMs(ghData.fact?.update);
 
     if (!state.data || ghMs >= curMs) {
+      const prevData = state.data;
       state.data = ghData;
       state.source = "github";
+      await notifyScheduleChanges(prevData, state.data, GROUPS);
     } else if (!state.data.preset && ghData.preset) {
       state.data.preset = ghData.preset;
     }
@@ -234,11 +237,14 @@ async function runScheduleCycle() {
       dtekData.preset = state.data.preset;
     }
 
+    const prevData = state.data;
     state.data = dtekData;
     state.source = "dtek";
     state.dtekError = null;
     state.lastSuccessAt = Date.now();
     state.failCount = 0;
+
+    await notifyScheduleChanges(prevData, state.data, GROUPS);
 
     await refreshTelegramNews();
     setTimeout(runScheduleCycle, TEN_MINUTES);
