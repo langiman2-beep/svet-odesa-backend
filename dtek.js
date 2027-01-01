@@ -27,10 +27,10 @@ const FETCH_TIMEOUT = 15 * 1000;
 let state = {
   data: null,
   source: "none",
+  dtekError: null,
   lastSuccessAt: null,
   failCount: 0,
   tgNotice: null,
-  tgNotices: [],
   tgUpdatedAt: null,
 };
 
@@ -40,6 +40,7 @@ function decodeHtmlEntities(str) {
   return str
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
+    .replace(/&#33;/g, "!")
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -127,7 +128,7 @@ async function fetchGithubFallback() {
   return rawJson;
 }
 
-async function fetchTelegramNotices() {
+async function fetchEmergencyNotice() {
   const res = await fetch(FALLBACK_TG_URL, {
     headers: { "User-Agent": "Mozilla/5.0" },
     signal: AbortSignal.timeout(FETCH_TIMEOUT),
@@ -141,41 +142,47 @@ async function fetchTelegramNotices() {
     ),
   ];
 
-  const recentPosts = matches
+  const odesaPosts = matches
     .slice(-15)
     .map((m) =>
       decodeHtmlEntities(
         m[1]
-          .replace(/<br\s*\/?>/gi, "\n")
+          .replace(/<br\s*\/?>/gi, " ")
           .replace(/<[^>]+>/g, " ")
-          .replace(/[ \t]+/g, " ")
-          .replace(/\n{3,}/g, "\n\n")
+          .replace(/\s+/g, " ")
           .trim(),
       ),
     )
     .filter((text) => /одес|одещ/i.test(text));
 
-  return recentPosts.slice(-5).reverse();
+  const latest = odesaPosts[odesaPosts.length - 1];
+  if (!latest) return null;
+
+  if (
+    /скасован|повертаємось до графік|знову зі світлом|графіки діють/i.test(
+      latest,
+    )
+  ) {
+    return null;
+  }
+
+  if (/екстрені|екстрених|аварійні|аварійних|графіки не діють/i.test(latest)) {
+    return "За даними ДТЕК (@dtek_ua): в області діють екстрені відключення, графіки тимчасово не застосовуються.";
+  }
+
+  return null;
 }
 
 async function refreshTelegramNews() {
   try {
-    const posts = await fetchTelegramNotices();
-    if (posts.length > 0) {
-      state.tgNotices = posts;
-      state.tgNotice = posts[0];
-      state.tgUpdatedAt = Date.now();
-      console.log(
-        `[DTEK] Telegram обновлён (постов по Одессе: ${posts.length}).`,
-      );
-    }
+    state.tgNotice = await fetchEmergencyNotice();
+    state.tgUpdatedAt = Date.now();
   } catch (tgErr) {
     console.warn(`[DTEK] Telegram недоступен: ${tgErr.message}`);
   }
 }
 
 async function runScheduleCycle() {
-  // 1. Сначала пробуем напрямую с ДТЭК
   try {
     const dtekData = await fetchDtekDirect();
     if (!dtekData.preset && state.data?.preset) {
@@ -184,20 +191,18 @@ async function runScheduleCycle() {
 
     state.data = dtekData;
     state.source = "dtek";
+    state.dtekError = null;
     state.lastSuccessAt = Date.now();
     state.failCount = 0;
-    console.log(
-      `[DTEK] Обновлено напрямую с ДТЭК (${dtekData.fact.update}). Следующая проверка через 10 мин.`,
-    );
 
     await refreshTelegramNews();
     setTimeout(runScheduleCycle, TEN_MINUTES);
     return;
   } catch (dtekErr) {
+    state.dtekError = dtekErr.message;
     console.warn(`[DTEK] Прямой запрос не прошёл: ${dtekErr.message}`);
   }
 
-  // 2. Если ДТЭК не ответил — страхуемся через GitHub
   try {
     const ghData = await fetchGithubFallback();
     const curMs = parseUpdateMs(state.data?.fact?.update);
@@ -212,9 +217,6 @@ async function runScheduleCycle() {
 
     state.lastSuccessAt = Date.now();
     state.failCount = 0;
-    console.log(
-      `[DTEK] Взят резерв с GitHub (${ghData.fact?.update}). Следующая проверка через 10 мин.`,
-    );
 
     await refreshTelegramNews();
     setTimeout(runScheduleCycle, TEN_MINUTES);
@@ -226,19 +228,15 @@ async function runScheduleCycle() {
     );
   }
 
-  // 3. Если легли оба — пробуем ещё до 10 раз, потом Telegram
   if (state.failCount < 10) {
     setTimeout(runScheduleCycle, ONE_MINUTE);
     return;
   }
 
   await refreshTelegramNews();
-  if (state.tgNotice) {
-    state.source = "telegram";
-  }
+  if (state.tgNotice) state.source = "telegram";
 
   state.failCount = 0;
-  console.log("[DTEK] Уходим в паузу на 1 час перед новой серией проверок.");
   setTimeout(runScheduleCycle, ONE_HOUR);
 }
 
@@ -339,6 +337,7 @@ function getScheduleResponse(groupInput = "1.1") {
     selectedGroup: group,
     groups: GROUPS,
     source: state.source,
+    dtekError: state.dtekError,
     updatedAt: dtekUpdatedAt,
     dtekUpdatedAt,
     lastSuccessAt: state.lastSuccessAt
@@ -350,7 +349,6 @@ function getScheduleResponse(groupInput = "1.1") {
     isStale,
     warningMessage,
     tgNotice: state.tgNotice,
-    tgNotices: state.tgNotices,
     today: todaySchedule,
     tomorrow: tomorrowSchedule,
     week: weekSchedule,
