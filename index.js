@@ -131,11 +131,12 @@ app.get("/api/schedule", (req, res) => {
 // Когда выкладываешь новый APK на сервер, просто меняй тут version и buildNumber
 app.get("/api/version", (req, res) => {
   res.json({
-    version: "1.0.2",
-    buildNumber: 4,
-    downloadUrl: "https://downloads.odesa.org.ua/svet-odesa.apk",
+    version: "1.1.0",
+    buildNumber: 6,
+    downloadUrl:
+      "https://play.google.com/store/apps/details?id=com.langust.svet_mobile",
     notes:
-      "Стабілізовано фонове оновлення графіків та своєчасні сповіщення (додано налаштування роботи у фоні).",
+      "Оновлено інтерфейс, додано розділ «Про програму» та покращено стабільність сповіщень.",
   });
 });
 
